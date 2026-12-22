@@ -1,0 +1,13 @@
+# Local Apple Silicon build. All payload rules come from the base.
+extends: ./electron-builder.yml
+appId: com.camppartem.learnharness.hybrid
+productName: LearnHarness Hybrid
+extraMetadata:
+  learnHarnessHybrid: true
+publish: null
+mac:
+  target: dir
+  identity: "-"
+  notarize: false
+  # The local build has no Developer ID team for library validation.
+  hardenedRuntime: false

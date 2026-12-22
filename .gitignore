@@ -1,0 +1,43 @@
+node_modules/
+data/
+.next/
+*.log
+.DS_Store
+*.tsbuildinfo
+# Local environment secrets; example templates may be committed.
+.env
+.env.*
+!.env.example
+!.env.*.example
+.memory/
+SCOPE.md
+# Local-only learning records and optional upstream test data
+/tests/fixtures/golden-data/
+real-data-extraction/
+dist/
+# Generated offline authoring-skill download (dev/build preparation).
+/public/plugin-authoring/
+
+# Generated app-owned plugin packages and transactional staging.
+/core-plugins/
+/.core-plugins-*/
+
+# dev auth/keys store (auth-keys wave): repo-root auth.json — secrets never committed
+auth.json
+auth.json.*
+*.p12
+*.pfx
+*.key
+*.pem
+!/tests/fixtures/security-tls/cert.pem
+!/tests/fixtures/security-tls/key.pem
+*.sqlite*
+*.db
+*.mobileprovision
+.npmrc
+chatgpt-credentials.json*
+github-copilot-credentials.json*
+xai-credentials.json*
+
+# dev-fresh launcher scratch (fresh-user sim): disposable per launch
+.fresh-data/

@@ -1,0 +1,1084 @@
+"use client";
+
+import { useT, translator, type Translate } from "@/components/i18n";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import { MenuShell } from "@/components/menu-shell";
+import { DeleteFolderDialog, DeleteSessionDialog, folderDeleteCopy, type DeleteDialogCopy } from "@/components/delete-session-dialog";
+import type { ChatDeleteMode, ThemeMode } from "@/src/core";
+import { DumbbellIcon, FolderPlusIcon, MessageSquareIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, SearchIcon, SettingsIcon, WaypointsIcon } from "lucide-react";
+import { ActivitySection } from "@/components/activity-dock";
+import { CoverageMenuBlock } from "@/components/extraction-coverage";
+import { LhMark } from "@/components/lh-mark";
+import { BrailleSpinner } from "@/components/braille-spinner";
+import { KeyboardShortcuts } from "@/components/keyboard-shortcuts";
+import { SettingsDialogProvider, useSettingsDialog } from "@/components/settings/settings-dialog.tsx";
+import { Hint } from "@/components/ui/hint";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
+import { buildSessionTree, flattenSessionTree, folderDeletionScope, placementOf, type FolderDeletionScope, type SessionTreeNode } from "@/src/core";
+import { useSourceDirectory } from "@/components/source-directory";
+import { NewFolderRow, SidebarFolderRow, SidebarFolderRule, SIDEBAR_COMPACT_ROW, sidebarNameFont, sidebarRail, sidebarRowBox, useOpenFolders, useSidebarDrop } from "@/components/sidebar-folders";
+import { useAppearance } from "@/components/settings/appearance";
+import { SourceDragRow } from "@/components/source-folder-tree";
+import { OverlayScrollArea } from "@/components/overlay-scroll";
+import { SessionListProvider, useSessionList } from "./session-list";
+import type { ChatListItem } from "@/src/core";
+import { kbdEventForAction } from "@/src/core";
+import { notifySettingsSaved } from "@/components/settings-signal";
+import { PluginWidgets } from "@/components/plugins";
+import { PluginSidebarActions } from "@/components/plugin-chrome";
+import { HostContentRootContext, HostRouteLifetimeProvider } from "@/components/host-content-root";
+import { isInteractionScopeEligible } from "@/components/plugin-input-focus";
+import { InteractionLayersProvider, useInteractionLayers, useOptionalInteractionLayers } from "@/components/interaction-layers";
+import { StartupMessage, type StartupMessageOffer } from "@/components/startup-message";
+import { DEFAULT_SIDEBAR_WIDTH, WEB_SIDEBAR_AUTOCLOSE, SidebarFrame, sidebarWidth } from "@/components/sidebar-frame";
+import type { ChatGPTControlBridge, NativeSubscriptionControlBridge } from "@/src/core";
+import type { UpdateState } from "@/components/settings/update-settings.tsx";
+import { FilePathDropZone } from "@/components/file-path-drop-zone";
+import type { DesktopUIPreferences } from "@/components/ui-preferences";
+
+const STORAGE_KEY = "lh:sidebar-open";
+const WIDTH_KEY = "lh:sidebar-width";
+// Match electron/main.cjs. Narrow tabs open over the page, while the
+// desktop shell widens to make room for an inline sidebar.
+export const SIDEBAR_AUTOCLOSE = 928;
+
+// Module scope, guarded for SSR (the server has no navigator).
+const IS_ELECTRON = typeof navigator !== "undefined" && navigator.userAgent.includes("Electron");
+
+declare global {
+	interface Window {
+		/** Preload bridge (electron/preload.cjs) — Electron only, absent in the browser. */
+		lh?: {
+			/** Read-only host OS; determines the native-control gutter. */
+			platform?: string;
+			/** Resolve an OS-backed File without copying/uploading its contents. */
+			getPathForFile?: (file: File) => string;
+			/** Choose one original directory path, without reading its contents. */
+			chooseAttachmentFolder?: () => Promise<string | null>;
+			/** Open only the app-owned community plugins directory. */
+			openPluginsFolder?: () => Promise<void>;
+			/** Host-owned device UI preferences. Not a plugin API. */
+			uiPreferences?: DesktopUIPreferences;
+			/** External Next desktop-dev uses the server's web connections. */
+			subscriptionTransport?: "desktop" | "web";
+			openSubscriptionBrowser?: (action: string) => Promise<void>;
+			chatgpt?: ChatGPTControlBridge;
+			subscriptions?: NativeSubscriptionControlBridge;
+			/** Optional minimum viewport width in CSS pixels; no argument keeps the sidebar behavior. */
+			expandWindow: (minimumCssWidth?: number) => void;
+			/** Native chrome follows the active theme (theme wave): main sets
+			 *  themeSource and repaints the window background / overlay. */
+			setAppearance?: (a: { mode: ThemeMode; background: string }) => void;
+			/** The zoom truth (owner round 7): subscribes to "lh:zoom" pushes; returns unsubscribe. */
+			onZoom?: (cb: (factor: number) => void) => () => void;
+			getZoom?: () => Promise<number>;
+			/** Observational update events and a snapshot for late subscribers. */
+			onUpdateStatus?: (cb: (status: UpdateState) => void) => () => void;
+			getUpdateState?: () => Promise<UpdateState>;
+			/** Explicit manual check also downloads and stages available updates. */
+			checkForUpdates?: () => Promise<void>;
+			installUpdate?: () => void;
+			onOpenSettings?: (cb: (section: string) => void) => () => void;
+			takeStartupMessage?: () => Promise<StartupMessageOffer | null>;
+			dismissStartupMessage?: (id: string) => Promise<boolean>;
+		};
+	}
+}
+
+const SidebarContext = createContext({
+	viewport: Infinity,
+	overlay: false,
+	preferredWidth: DEFAULT_SIDEBAR_WIDTH,
+	resize: (_width: number) => {},
+	open: false,
+	requestedOpen: false,
+	toggle: () => {},
+});
+
+export function useSidebar() {
+	return useContext(SidebarContext);
+}
+
+export function SidebarProvider({ children }: { children: React.ReactNode }) {
+	useEffect(() => {
+		const bridge = window.lh?.chatgpt;
+		if (!bridge) return;
+		const off = bridge.onChange((notifyCatalogReaders) => {
+			if (notifyCatalogReaders !== false) notifySettingsSaved("keys");
+		});
+		notifySettingsSaved("keys"); // cover changes missed before this root-lifetime subscription
+		return off;
+	}, []);
+	// Start closed so server and client first-render agree (no hydration
+	// mismatch); the stored value is applied after mount.
+	const [open, setOpen] = useState(false);
+	const [viewport, setViewport] = useState(Infinity);
+	const [preferredWidth, setPreferredWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
+	const [overlayOpen, setOverlayOpen] = useState(false);
+	const narrow = viewport < (IS_ELECTRON ? SIDEBAR_AUTOCLOSE : WEB_SIDEBAR_AUTOCLOSE);
+	const overlay = narrow && !IS_ELECTRON;
+	const [mounted, setMounted] = useState(false);
+
+	useEffect(() => {
+		// Electron shell detection (merged chrome, 2026-09-17): keys the
+		// .lh-electron CSS (app/globals.css) that turns the header bands
+		// into the window's drag surface. Post-mount only — server HTML
+		// and first client render must agree (no hydration mismatch),
+		// and in the plain browser the class never appears.
+		if (IS_ELECTRON) {
+			document.documentElement.classList.add("lh-electron");
+			document.documentElement.dataset.lhPlatform = window.lh?.platform ?? "";
+		}
+
+		// THE ZOOM TRUTH (owner round 7, 2026-10-05): ⌘±/⌘0 zoom the UI
+		// (Electron zoomFactor) while the native traffic lights stay
+		// physical-fixed — the CSS gutter lengths divide by this factor so
+		// their RENDERED size never moves. getZoom covers the first-paint
+		// race; every later change arrives as an lh:zoom push.
+		const setZoomVar = (factor: number) =>
+			document.documentElement.style.setProperty("--lh-zoom", String(factor));
+		const off = window.lh?.onZoom?.(setZoomVar);
+		void window.lh?.getZoom?.().then(setZoomVar);
+
+		const stored = localStorage.getItem(STORAGE_KEY);
+		// Default: open (first run introduces the sidebar).
+		setOpen(stored === null ? true : stored === "1");
+		const storedWidth = Number(localStorage.getItem(WIDTH_KEY));
+		if (Number.isFinite(storedWidth) && storedWidth > 0) setPreferredWidth(sidebarWidth(storedWidth));
+		setMounted(true);
+		return () => off?.();
+	}, []);
+
+	// A temporary web overlay never overwrites the desktop preference.
+	useEffect(() => {
+		const onResize = () => {
+			setViewport(window.innerWidth ?? Infinity);
+			if (window.innerWidth >= WEB_SIDEBAR_AUTOCLOSE) setOverlayOpen(false);
+		};
+		onResize();
+		window.addEventListener("resize", onResize);
+		return () => window.removeEventListener("resize", onResize);
+	}, []);
+
+	const resize = useCallback((width: number) => {
+		setPreferredWidth(width);
+		localStorage.setItem(WIDTH_KEY, String(width));
+	}, []);
+
+	const toggle = useCallback(() => {
+		if (overlay) {
+			setOverlayOpen(value => !value);
+			return;
+		}
+		const next = narrow || !open;
+		setOpen(next);
+		localStorage.setItem(STORAGE_KEY, next ? "1" : "0");
+		if (narrow) window.lh?.expandWindow();
+	}, [narrow, overlay, open]);
+
+	// ⌘B: the global shortcut dispatches kbdEventForAction("toggle-sidebar")
+	// and the context answers on exactly that name — the shared spelling
+	// is the fix for the interlude bug (the listener sat on the pre-
+	// convention name "lh:toggle-sidebar" while the dispatcher sent
+	// "lh:kbd-toggle-sidebar", so ⌘B silently did nothing; owner
+	// 2026-09-25).
+	useEffect(() => {
+		const event = kbdEventForAction("toggle-sidebar");
+		const onToggle = () => toggle();
+		window.addEventListener(event, onToggle);
+		return () => window.removeEventListener(event, onToggle);
+	}, [toggle]);
+
+	return (
+		<SidebarContext.Provider value={{ open: overlay ? overlayOpen : open && !narrow, requestedOpen: open, toggle, viewport, overlay, preferredWidth, resize }}>
+			{/* transitions gated on mount: no slide-in flash on page load */}
+			<div className={cn("flex h-dvh", mounted && "[&_.sidebar-motion]:transition-[width,margin,opacity]")}>{children}</div>
+		</SidebarContext.Provider>
+	);
+}
+
+const sidebarToggleFootprint = (open: boolean) => cn("sidebar-motion h-9 shrink-0 duration-200",
+	open ? "w-0 -mr-3" : "w-9 mr-0 lh-closed-toggle");
+
+/** Reserve the toggle's animated width and native traffic-light gutter
+ * in a separate paint layer without adding a second control or drag mask. */
+export function SidebarToggleSpacer() {
+	const { open } = useSidebar();
+	return <span aria-hidden="true" className={sidebarToggleFootprint(open)} />;
+}
+
+/** Hamburger for page headers — only visible when the sidebar is closed.
+ *
+ *  Owner, round 6c: the toggle is ALWAYS MOUNTED, owning a slot whose
+ *  width+margin animate in LOCKSTEP with the sidebar's own width
+ *  transition (same duration-200, same easing, both gated on mount) —
+ *  before, it mounted/unmounted in one frame, so its 48px footprint
+ *  (button + gap) popped and dragged the title and chips sideways while
+ *  the sidebar was still mid-slide. When open the slot is exactly zero
+ *  (w-0 -mr-3: width 0, the negative margin cancels the header's gap-3),
+ *  so resting layouts are pixel-identical to the old conditional render.
+ *  The icon fades with the slot and is clipped by it as it collapses —
+ *  no popping in either direction. */
+export function SidebarToggle() {
+	const t = useT();
+	const { open, toggle } = useSidebar();
+	return (
+		<span className={cn(sidebarToggleFootprint(open), "lh-no-drag relative flex overflow-hidden")}>
+			<Hint label={t("Open sidebar")} action="toggle-sidebar">
+			<Button
+				variant="ghost"
+				size="icon"
+				aria-label={t("Open sidebar")}
+				aria-hidden={open}
+				tabIndex={open ? -1 : 0}
+				onClick={toggle}
+				className={cn("sidebar-motion duration-200", open ? "pointer-events-none opacity-0" : "opacity-100")}
+			>
+				{/* Owner, round 6: size-4, SAME as the close glyph — the toggle
+				    must not grow when the sidebar is closed (it did: size-5 here).
+				    The small look is the standard, both directions. */}
+				<PanelLeftOpenIcon className="size-4" />
+			</Button>
+			</Hint>
+		</span>
+	);
+}
+
+/** Compact "how long ago": "just now", "5m ago", "3h ago", "2d ago",
+ *  then a plain date. How long a session has been WAITING matters more
+ *  than an absolute timestamp. Beyond a week the date renders ISO
+ *  (YYYY-MM-DD, zero-padded) — the international standard: unambiguous
+ *  in any locale and it sorts (owner, typography round 5; the old
+ *  M/D/YYYY was the US convention. A user-locale setting can come later
+ *  — trivial, a format function swap). Pure — exported for tests. */
+export function timeAgo(iso: string, now = new Date(), t = translator("en")): string {
+	const ms = now.getTime() - new Date(iso).getTime();
+	if (ms < 60_000) return t("just now");
+	const min = Math.floor(ms / 60_000);
+	if (min < 60) return t("{count}m ago", { count: min });
+	const h = Math.floor(min / 60);
+	if (h < 24) return t("{count}h ago", { count: h });
+	const d = Math.floor(h / 24);
+	if (d < 7) return t("{count}d ago", { count: d });
+	const date = new Date(iso);
+	const mm = String(date.getMonth() + 1).padStart(2, "0");
+	const dd = String(date.getDate()).padStart(2, "0");
+	return t.locale === "ru" ? `${dd}.${mm}.${date.getFullYear()}` : `${date.getFullYear()}-${mm}-${dd}`;
+}
+
+/** Expose the full status and date even when a title is truncated. */
+function sessionMeta(chat: ChatListItem, age: string, t: Translate): string {
+	if (chat.compacting) return t("Compacting context · {age}", { age });
+	if (chat.pendingQuestion) return t("Waiting for input · {age}", { age });
+	if ((chat.kind ?? "teach") === "practice" && chat.pendingProblem) {
+		return t("Problem waiting · {age}", { age });
+	}
+	if (chat.busy) return t("Working…");
+	return age;
+}
+
+function SessionIcon({ chat, active }: { chat: ChatListItem; active: boolean }) {
+	const t = useT();
+	const color = active ? "text-(--lh-accent)" : "text-muted-foreground";
+	return chat.kind === "practice"
+		? <DumbbellIcon aria-label={t("Practice session")} className={cn("size-3.5 shrink-0", color)} />
+		: <MessageSquareIcon aria-hidden="true" className={cn("size-3.5 shrink-0", color)} />;
+}
+
+export function SessionRow({
+	chat,
+	active,
+	onOpen,
+	kbdSelected = false,
+	onContextMenu,
+	depth = 0,
+	compact = false,
+}: {
+	chat: ChatListItem;
+	compact?: boolean;
+	active: boolean;
+	onOpen: () => void;
+	/** Folder depth in the sidebar tree (0 = unfiled). */
+	depth?: number;
+	/** Keyboard-cycle highlight (shortcut wave A: Alt+↑/↓ + Alt+Enter) —
+	 *  visually distinct from the active session, which stays filled. */
+	kbdSelected?: boolean;
+	/** Right-click opens the context menu (wave 6: Rename / Delete). */
+	onContextMenu?: (e: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
+	const t = useT();
+	const age = compact ? "" : timeAgo(chat.updatedAt, undefined, t);
+	const meta = sessionMeta(chat, age, t);
+	return (
+		<button
+			type="button"
+			onClick={onOpen}
+			onContextMenu={onContextMenu}
+			data-testid={kbdSelected ? "session-row-kbd" : "session-row"}
+			data-session-id={chat.id}
+			aria-current={active ? "page" : undefined}
+			title={compact ? chat.title : `${chat.title} · ${meta}`}
+			className={cn(
+				"relative flex w-full items-center gap-2 rounded-[7px] pr-2.5 text-left hover:bg-accent focus-visible:bg-accent",
+				compact ? SIDEBAR_COMPACT_ROW : "h-[34px]",
+				active ? "bg-accent text-foreground" : "text-foreground/85",
+				kbdSelected && "bg-accent ring-1 ring-inset ring-(--lh-accent)",
+			)}
+			style={{ paddingLeft: sidebarRowBox(depth).paddingLeft }}
+		>
+			<SessionIcon chat={chat} active={active} />
+			<span className={cn("min-w-0 flex-1 truncate", sidebarNameFont(compact))}>{chat.title}</span>
+			{(chat.busy || chat.compacting) && <BrailleSpinner />}
+			{!compact && (
+				<>
+					<span className="sr-only">{meta}</span>
+					<time aria-hidden="true" dateTime={chat.updatedAt} className="shrink-0 text-xs tabular-nums text-(--lh-secondary)">
+						{age.replace(/ ago$/, "")}
+					</time>
+				</>
+			)}
+		</button>
+	);
+}
+
+/** The inline-rename row (wave 6): same geometry as SessionRow, but the
+ *  title line becomes a text input — select-all on entry (the click means
+ *  "replace", the header rename's rule), Enter/blur commits, Esc discards.
+ *  The row retains the list's density mid-edit. */
+export function RenameRow({ chat, onCommit, onCancel, depth = 0, compact = false }: { chat: ChatListItem; onCommit: (next: string) => void; onCancel: () => void; depth?: number; compact?: boolean }) {
+	const t = useT();
+	const [draft, setDraft] = useState(chat.title);
+	const interactions = useOptionalInteractionLayers();
+	const inputRef = useRef<HTMLInputElement | null>(null);
+	useEffect(() => {
+		const el = inputRef.current;
+		if (el) {
+			el.focus();
+			el.select();
+		}
+	}, []);
+	return (
+		<div
+			data-testid="session-rename-row"
+			className={cn("relative flex w-full items-center gap-2 rounded-[7px] bg-accent pr-2.5", compact ? SIDEBAR_COMPACT_ROW : "h-[34px]")}
+			style={{ paddingLeft: sidebarRowBox(depth).paddingLeft }}
+		>
+			<SessionIcon chat={chat} active={false} />
+			<span className="min-w-0 flex-1">
+				<input
+					ref={inputRef}
+					value={draft}
+					spellCheck={false}
+					onChange={(e) => setDraft(e.target.value)}
+					onBlur={() => onCommit(draft)}
+					onKeyDown={(e) => {
+						if (e.key === "Enter") e.currentTarget.blur();
+						if (e.key === "Escape") {
+							if (interactions && !interactions.isElementEligible(e.currentTarget)) return;
+							interactions?.claimEscape(e);
+							e.stopPropagation(); // discard, not also the sidebar/chat chains
+							onCancel();
+						}
+					}}
+					aria-label={t("Rename session")}
+					data-testid="session-rename-input"
+					className={cn("w-full min-w-0 truncate border-0 border-b border-border bg-transparent px-0 text-foreground outline-none", sidebarNameFont(compact))}
+				/>
+				{!compact && <span className="sr-only">{sessionMeta(chat, timeAgo(chat.updatedAt, undefined, t), t)}</span>}
+			</span>
+		</div>
+	);
+}
+
+/** The three-way kind filter (practice sessions, owner 2026-10-04):
+ *  Teaching / All / Practice — a client-side filter over the same
+ *  snapshot, persisted in localStorage, defaulting to All. */
+export type SessionKindFilter = "teach" | "all" | "practice";
+const KIND_FILTER_KEY = "lh:session-kind-filter";
+
+function SessionsSidebar() {
+	const t = useT();
+	const { appearance: { compactSessionList } } = useAppearance();
+	const interactions = useInteractionLayers();
+	const { open, toggle, overlay, preferredWidth, resize, viewport } = useSidebar();
+	const { chats, removeChats } = useSessionList();
+	const [query, setQuery] = useState("");
+	const [kindFilter, setKindFilter] = useState<SessionKindFilter>("all");
+	useEffect(() => {
+		const stored = window.localStorage.getItem(KIND_FILTER_KEY);
+		if (stored === "teach" || stored === "all" || stored === "practice") setKindFilter(stored);
+	}, []);
+	const setFilter = useCallback((f: SessionKindFilter) => {
+		setKindFilter(f);
+		window.localStorage.setItem(KIND_FILTER_KEY, f);
+	}, []);
+	const pathname = usePathname();
+	const router = useRouter();
+	const { open: openSettings } = useSettingsDialog();
+
+	/* New session (owner, 2026-09-13): NO POST — the button opens the
+	   sessionless draft view; the session is created only when the first
+	   message is sent (and that message becomes its title). Search: a
+	   client-side filter over the poll snapshot — no server round trip. */
+	const navigate = (href: string) => {
+		if (overlay && open) toggle();
+		router.push(href);
+	};
+
+	/* FUZZY (owner round 8, 2026-10-05): subsequence match ranked by
+	 * fuzzyScore — prefix beats word-boundary beats scattered. FOLDERS
+	 * (approved plan): the list is the shared source organization's tree;
+	 * the type filter still narrows sessions first, search keeps matching
+	 * titles only, and each tree level ranks by match while searching.
+	 * Outside search every level orders by recent activity. Any active
+	 * filter or search hides folders without matches. */
+	const { directory, failure: folderFailure, clearFailure: clearFolderFailure, reportFailure: reportFolderFailure, change: changeFolders } = useSourceDirectory(open);
+	const organization = directory?.organization;
+	const { openFolders, setOpen: setFolderOpen } = useOpenFolders();
+	const searching = query.trim() !== "";
+	// Search shows every folder open; collapsing one there affects only that
+	// search, never the remembered open/closed state.
+	const [searchFolds, setSearchFolds] = useState<{ query: string; ids: ReadonlySet<string> }>({ query: "", ids: new Set() });
+	const searchFolded = useCallback((id: string) => searchFolds.query === query && searchFolds.ids.has(id), [searchFolds, query]);
+	const isFolderOpen = useCallback((id: string) => searching ? !searchFolded(id) : openFolders.has(id), [searching, searchFolded, openFolders]);
+	const toggleFolder = useCallback((id: string) => {
+		if (searching) {
+			setSearchFolds((previous) => {
+				const ids = new Set(previous.query === query ? previous.ids : []);
+				if (ids.has(id)) ids.delete(id); else ids.add(id);
+				return { query, ids };
+			});
+			return;
+		}
+		setFolderOpen(id, !openFolders.has(id));
+	}, [searching, query, openFolders, setFolderOpen]);
+	const tree = useMemo(() => {
+		if (!chats) return null;
+		const include = kindFilter === "all" ? undefined : (c: ChatListItem) => (c.kind ?? "teach") === kindFilter;
+		return buildSessionTree(chats, organization, { query, include });
+	}, [chats, kindFilter, organization, query]);
+	const rows = useMemo(() => tree && flattenSessionTree(tree, isFolderOpen), [tree, isFolderOpen]);
+	// The keyboard walk follows the visible session rows in tree order.
+	const shown = useMemo(() => rows?.flatMap((r) => r.type === "session" ? [r.session] : []) ?? null, [rows]);
+
+	/* ── Keyboard seams (shortcut wave A, 2026-09-17; search-walk round
+	   2026-10-10) ── ⌘⇧F focuses the search field — and THE SEARCH OWNS THE
+	   WALK: ↑/↓ cycle the filtered list (wrap — "cycle"), Enter opens the
+	   walked row, or the FIRST match when nothing is walked (owner,
+	   2026-10-10 — the quick-open pattern: ⌘⇧F, type, Enter, done). The
+	   Alt+↑/↓/↵ global cycle was RETIRED the same round: barely used,
+	   felt laggy. The selection is a row index into `shown`, so the walk
+	   follows whatever the query + kind filter leave. Mouse and keyboard
+	   coexist: hovering doesn't claim, a click or an open clears the
+	   selection. */
+	const [kbdIndex, setKbdIndex] = useState<number | null>(null);
+	const searchRef = useRef<HTMLInputElement>(null);
+	const pendingSearch = useRef(false);
+	const listRef = useRef<HTMLDivElement>(null);
+
+	/* ── Wave 6 chunk A: context menu + inline rename + deletion ──
+	   Right-click a session row → MenuShell: the two management actions
+	   first (owner ruling), then — below a hairline — the extraction
+	   coverage block (owner-locked redesign 2026-09-24, order refined
+	   2026-09-24: Rename/Delete on top, the numbers + manual Extract
+	   affordance at the bottom). The anchor is the row that was
+	   right-clicked — assigned into a ref before the state flip so the
+	   shell measures it on its first (hidden) pass. */
+	const [ctxChatId, setCtxChatId] = useState<string | null>(null);
+	const ctxAnchorRef = useRef<HTMLElement | null>(null);
+	const [renamingId, setRenamingId] = useState<string | null>(null);
+	const [deleting, setDeleting] = useState<ChatListItem | null>(null);
+
+	const openContext = (e: React.MouseEvent<HTMLButtonElement>, chat: ChatListItem) => {
+		e.preventDefault(); // suppress the native menu
+		ctxAnchorRef.current = e.currentTarget;
+		setCtxFolderId(null);
+		setCtxChatId(chat.id);
+	};
+
+	// The menu contract (agent-section's): any pointerdown outside the menu
+	// or its row closes it; Esc is CLAIMED so it never also aborts a turn
+	// or folds the sidebar. Right-clicking another row re-anchors: its
+	// pointerdown closes this menu, its contextmenu opens the next.
+	useEffect(() => {
+		if (ctxChatId === null) return;
+		const onPointerDown = (e: PointerEvent) => {
+			if (!interactions.isElementEligible(document.querySelector<HTMLElement>('[data-testid="session-context-menu"]'))) return;
+			const target = e.target as Node;
+			if (target instanceof Element && target.closest("[data-lh-menu]")) return;
+			if (ctxAnchorRef.current?.contains(target)) return;
+			setCtxChatId(null);
+		};
+		document.addEventListener("pointerdown", onPointerDown);
+		return () => document.removeEventListener("pointerdown", onPointerDown);
+	}, [ctxChatId, interactions]);
+
+	// Inline rename (owner ruling, wave 6): the row swaps to a text input;
+	// commit rides the SAME plumbing as the header rename — PUT the title,
+	// then lh:chat-renamed patches every listener (this sidebar's own
+	// listener patches the snapshot instantly; an open chat header hears
+	// it too). Esc discards; empty commit discards (the header's rules).
+	const commitRename = useCallback(async (id: string, next: string) => {
+		setRenamingId(null);
+		const t = next.trim();
+		if (t === "") return;
+		try {
+			const res = await fetch(`/api/chats/${id}`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ title: t }),
+			});
+			if (!res.ok) throw new Error(`rename failed: ${res.status}`);
+			window.dispatchEvent(new CustomEvent("lh:chat-renamed", { detail: { id, title: t } }));
+		} catch (err) {
+			console.error("rename failed:", err); // keep the old title
+		}
+	}, []);
+
+	// Delete success: patch the list instantly (the poll is the backstop),
+	// navigate home if the open session died (the chat view unmounts —
+	// drafts die with it, no orphan bubbles), and announce the graph
+	// revision so the graph view refetches (deletion is the one writer
+	// the status poll can't see — no run ever transitions some→none).
+	const onDeleted = useCallback(
+		(id: string, _mode: ChatDeleteMode, graphRevision: number) => {
+			setDeleting(null);
+			removeChats(new Set([id]));
+			if (pathname === `/chat/${id}`) router.push("/");
+			window.dispatchEvent(new CustomEvent("lh:graph-revision", { detail: { revision: graphRevision } }));
+		},
+		[pathname, router, removeChats],
+	);
+
+	useEffect(() => {
+		const focus = () => {
+			if (isInteractionScopeEligible(searchRef.current, interactions)) searchRef.current?.focus();
+		};
+		// In Electron the window may take several frames to finish expanding.
+		// Wait until the sidebar actually opens and loses its inert attribute.
+		if (open && pendingSearch.current) {
+			pendingSearch.current = false;
+			focus();
+		}
+		const onFocusSearch = () => {
+			if (interactions.getActiveModal() || interactions.getTopLayer()?.kind === "popup") return;
+			if (open) focus();
+			else {
+				pendingSearch.current = true;
+				toggle();
+			}
+		};
+		window.addEventListener("lh:kbd-sessions-search", onFocusSearch);
+		return () => window.removeEventListener("lh:kbd-sessions-search", onFocusSearch);
+	}, [open, toggle, interactions]);
+
+	// Keep the kbd-selected row in view.
+	const kbdId = kbdIndex === null ? null : shown?.[kbdIndex]?.id ?? null;
+	useEffect(() => {
+		if (kbdId === null) return;
+		listRef.current?.querySelector(`[data-session-id="${CSS.escape(kbdId)}"]`)?.scrollIntoView({ block: "nearest" });
+	}, [kbdId]);
+
+	/* ── Folders (approved plan): drag to move, right-click a folder for
+	   Rename / New subfolder / Delete. ── */
+	const folderDrop = useSidebarDrop(organization, changeFolders);
+	const [creatingFolder, setCreatingFolder] = useState<{ parentId: string | null } | null>(null);
+	const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+	const [ctxFolderId, setCtxFolderId] = useState<string | null>(null);
+	const [deletingFolder, setDeletingFolder] = useState<{ id: string; name: string; copy: DeleteDialogCopy; scope: FolderDeletionScope } | null>(null);
+	const folderAnchorRef = useRef<HTMLElement | null>(null);
+	const openFolderContext = (e: React.MouseEvent<HTMLButtonElement>, id: string) => {
+		e.preventDefault();
+		folderAnchorRef.current = e.currentTarget;
+		setCtxChatId(null);
+		setCtxFolderId(id);
+	};
+	useEffect(() => {
+		if (ctxFolderId === null) return;
+		const onPointerDown = (e: PointerEvent) => {
+			if (!interactions.isElementEligible(document.querySelector<HTMLElement>('[data-testid="folder-context-menu"]'))) return;
+			const target = e.target as Node;
+			if (target instanceof Element && target.closest("[data-lh-menu]")) return;
+			if (folderAnchorRef.current?.contains(target)) return;
+			setCtxFolderId(null);
+		};
+		document.addEventListener("pointerdown", onPointerDown);
+		return () => document.removeEventListener("pointerdown", onPointerDown);
+	}, [ctxFolderId, interactions]);
+	// A folder deletion's success: the session Delete's, for every session
+	// that went (list patch, home if the open one died, graph refetch).
+	const onFolderDeleted = useCallback(({ deletedChatIds, graphRevision }: { deletedChatIds: string[]; graphRevision: number }) => {
+		setDeletingFolder(null);
+		const gone = new Set(deletedChatIds);
+		removeChats(gone);
+		const openId = pathname.startsWith("/chat/") ? pathname.slice("/chat/".length) : null;
+		if (openId !== null && gone.has(openId)) router.push("/");
+		window.dispatchEvent(new CustomEvent("lh:graph-revision", { detail: { revision: graphRevision } }));
+	}, [pathname, router, removeChats]);
+	// The folder Delete (owner, 2026-11-18): the folder, its subfolders and
+	// every session inside go — practice sessions hidden by the type filter
+	// included — after the session dialog's confirmation; imported notes
+	// inside move to the parent. A folder without sessions goes at once.
+	const deleteFolder = (id: string) => {
+		if (!directory) return;
+		const organization = directory.organization;
+		const folder = organization.folders.find((f) => f.id === id);
+		const scope = folderDeletionScope(directory, id);
+		if (!folder || !scope) return;
+		setCtxFolderId(null);
+		clearFolderFailure();
+		if (scope.chatIds.length === 0) {
+			void fetch(`/api/graph/sources/folders/${encodeURIComponent(id)}?mode=preserve-graph`, {
+				method: "DELETE",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(scope),
+			})
+				.then(async (res) => { if (!res.ok) reportFolderFailure(((await res.json().catch(() => ({}))) as { error?: string }).error ?? t("Could not delete the folder ({status}).", { status: res.status })); })
+				.catch(() => reportFolderFailure(t("Could not delete the folder — network error.")));
+			return;
+		}
+		const copy = folderDeleteCopy({
+			sessions: scope.chatIds.length,
+			subfolders: scope.folderIds.length - 1,
+			notes: scope.noteIds.length,
+			parentName: folder.parentId === null ? null : organization.folders.find((f) => f.id === folder.parentId)?.name ?? null,
+		}, t);
+		setDeletingFolder({ id, name: folder.name, copy, scope });
+	};
+
+	const renderTree = (nodes: SessionTreeNode<ChatListItem>[], depth: number): React.ReactNode => nodes.map((node, index) => {
+		if (node.type === "session") {
+			const c = node.session;
+			const placedIn = organization ? placementOf(organization, c.id)?.folderId ?? null : null;
+			return (
+				<SourceDragRow key={c.id} kind="source" id={c.id} name={c.title} enabled={Boolean(organization) && renamingId !== c.id}
+					className="relative" style={{ marginLeft: sidebarRowBox(depth).marginLeft }} {...folderDrop.dropProps(placedIn)}>
+					{renamingId === c.id ? (
+						<RenameRow
+							chat={c}
+							depth={depth}
+							compact={compactSessionList}
+							onCommit={(next) => void commitRename(c.id, next)}
+							onCancel={() => setRenamingId(null)}
+						/>
+					) : (
+						<SessionRow
+							chat={c}
+							depth={depth}
+							compact={compactSessionList}
+							active={pathname === `/chat/${c.id}`}
+							kbdSelected={kbdId === c.id}
+							onOpen={() => {
+								setKbdIndex(null);
+								navigate(`/chat/${c.id}`);
+							}}
+							onContextMenu={(e) => openContext(e, c)}
+						/>
+					)}
+				</SourceDragRow>
+			);
+		}
+		const folder = node.folder;
+		const folderOpen = isFolderOpen(folder.id);
+		const creatingHere = creatingFolder?.parentId === folder.id;
+		const contentsShown = folderOpen && (node.children.length > 0 || creatingHere);
+		return (
+			<div key={folder.id} data-testid={`sidebar-folder-branch-${folder.id}`} className="relative" {...folderDrop.dropProps(folder.id)}>
+				{/* Adjacent folders share one rule. Expanded folders use the
+				    same outer rules, with no line under the folder heading. */}
+				{nodes[index - 1]?.type !== "folder" && <SidebarFolderRule depth={depth} edge="top" />}
+				{/* Keep the guide joined to the bottom rule below the last item. */}
+				{contentsShown && (
+					<div aria-hidden="true" data-testid={`sidebar-folder-thread-${folder.id}`} className="pointer-events-none absolute top-[23px] bottom-0 w-px bg-border/50"
+						style={{ left: sidebarRail(depth) }} />
+				)}
+				<SidebarFolderRow
+					folder={folder}
+					depth={depth}
+					open={folderOpen}
+					compact={compactSessionList}
+					draggable={Boolean(organization)}
+					dropActive={folderDrop.dropTarget === folder.id}
+					renaming={renamingFolderId === folder.id}
+					onToggle={() => toggleFolder(folder.id)}
+					onContextMenu={(e) => openFolderContext(e, folder.id)}
+					onRename={(name) => changeFolders({ action: "rename-folder", id: folder.id, name })}
+					onRenameDone={() => setRenamingFolderId(null)}
+				/>
+				{folderOpen && creatingHere && (
+					<NewFolderRow depth={depth + 1} compact={compactSessionList} onDone={() => setCreatingFolder(null)}
+						onCreate={(name) => changeFolders({ action: "create-folder", name, parentId: folder.id })} />
+				)}
+				{folderOpen && renderTree(node.children, depth + 1)}
+				<SidebarFolderRule depth={depth} edge="bottom" />
+			</div>
+		);
+	});
+
+	return (
+		<SidebarFrame open={open} onDismiss={toggle} overlay={overlay} viewport={viewport} preferredWidth={preferredWidth} onResize={resize}>
+				<div className="lh-drag lh-lights-gutter flex h-(--lh-header-height) shrink-0 select-none items-center justify-between gap-1 px-2">
+					<Hint label={t("Home")} side="right">
+						<Link href="/" aria-label={t("Home")} onNavigate={overlay ? toggle : undefined}
+							className="lh-no-drag flex h-8 min-w-0 items-center gap-2 rounded-[7px] px-2 hover:bg-accent focus-visible:bg-accent [[data-lh-platform=darwin]_&]:gap-1.5 [[data-lh-platform=darwin]_&]:px-0">
+							<LhMark className="size-5 shrink-0" />
+							<span className="truncate text-sm font-semibold tracking-tight">LearnHarness</span>
+						</Link>
+					</Hint>
+					<Hint label={t("Close sidebar")} action="toggle-sidebar">
+						<Button variant="ghost" size="icon-sm" aria-label={t("Close sidebar")} onClick={toggle}
+							className="lh-no-drag text-muted-foreground">
+							<PanelLeftCloseIcon className="size-4" />
+						</Button>
+					</Hint>
+				</div>
+
+				{/* Core doors always lead explicit plugin sidebar placements. */}
+				<Hint label={t("Knowledge graph")} action="jump-graph" side="right">
+					<Link href="/graph" onNavigate={overlay ? toggle : undefined}
+						aria-current={pathname === "/graph" ? "page" : undefined}
+						className="mx-2 mb-0.5 flex h-[34px] shrink-0 items-center gap-2.5 rounded-[7px] px-2.5 text-sm text-foreground/90 hover:bg-accent focus-visible:bg-accent aria-[current=page]:bg-accent">
+						<WaypointsIcon className="size-4 shrink-0 text-muted-foreground" />
+						<span className="min-w-0 truncate">{t("Knowledge graph")}</span>
+					</Link>
+				</Hint>
+				<PluginSidebarActions>
+					<button
+						type="button"
+						data-testid="new-session"
+						title={t("Teaching")}
+						onClick={() => navigate("/chat/new")}
+						className="flex h-[34px] w-full min-w-0 items-center gap-2.5 rounded-[7px] px-2.5 text-sm text-foreground/90 hover:bg-accent focus-visible:bg-accent"
+					>
+						<PlusIcon className="size-4 shrink-0 text-muted-foreground" />
+						<span className="min-w-0 truncate">{t("Teaching")}</span>
+						<span className="sr-only">{t("create a new teaching session")}</span>
+					</button>
+					<button
+						type="button"
+						data-testid="new-session-practice"
+						title={t("Practice")}
+						onClick={() => navigate("/chat/new?mode=practice")}
+						className="flex h-[34px] w-full min-w-0 items-center gap-2.5 rounded-[7px] px-2.5 text-sm text-foreground/90 hover:bg-accent focus-visible:bg-accent"
+					>
+						<DumbbellIcon className="size-4 shrink-0 text-muted-foreground" />
+						<span className="min-w-0 truncate">{t("Practice")}</span>
+						<span className="sr-only">{t("create a new practice session")}</span>
+					</button>
+				</PluginSidebarActions>
+
+				<div className="mx-3 mt-2 mb-1 flex items-center gap-2">
+					<span className="text-sm font-medium text-muted-foreground">{t("Sessions")}</span>
+					<Hint label={t("Search sessions")} action="sessions-search" side="bottom">
+					<span className="relative min-w-0 flex-1">
+						<Input
+							ref={searchRef}
+							data-testid="session-search"
+							value={query}
+							onChange={(e) => {
+								setQuery(e.target.value);
+								// The list reorders under the query every keystroke —
+								// a stale walk index would point at the wrong row.
+								setKbdIndex(null);
+							}}
+							// THE SEARCH OWNS THE WALK (owner, 2026-10-10 — the
+							// retired Alt+↑/↓/↵ cycle's successor): ↑/↓ cycle the
+							// filtered rows (wrap), Enter opens the walked row —
+							// or the FIRST match when nothing is walked (the
+							// quick-open pattern) — then blurs (focus returns to
+							// the app per the Enter law; the query stays for
+							// re-searching). Esc leaves the search (owner,
+							// keyboard wave): blur back to normal, and claim the
+							// key so the window Esc chain (dictation / abort)
+							// doesn't also fire.
+							onKeyDown={(e) => {
+								if (e.key === "Escape") {
+									if (!interactions.isElementEligible(e.currentTarget)) return;
+									interactions.claimEscape(e);
+									e.stopPropagation();
+									e.currentTarget.blur();
+									return;
+								}
+								// Modified keys belong to the surface (⇧↵ etc.).
+								if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+								const n = shown?.length ?? 0;
+								if (n === 0) return;
+								if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+									// The rows move, not the caret.
+									e.preventDefault();
+									const dir = e.key === "ArrowDown" ? 1 : -1;
+									setKbdIndex((i) =>
+										i === null || i >= n ? (dir === 1 ? 0 : n - 1) : (i + dir + n) % n,
+										);
+									return;
+								}
+								if (e.key === "Enter") {
+									const target = shown![kbdIndex !== null && kbdIndex < n ? kbdIndex : 0];
+									if (!target) return;
+									e.preventDefault();
+									navigate(`/chat/${target.id}`);
+									setKbdIndex(null);
+									e.currentTarget.blur();
+								}
+							}}
+							placeholder={t("Search…")}
+							aria-label={t("Search sessions")}
+							className="h-8 rounded-[7px] border-transparent bg-transparent pl-7 text-sm shadow-none hover:bg-accent focus-visible:bg-card focus-visible:ring-0 dark:bg-transparent dark:hover:bg-accent"
+						/>
+						<SearchIcon className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+					</span>
+					</Hint>
+					{organization && (
+						<Hint label={t("Add folder")} side="bottom">
+							<button
+								type="button"
+								aria-label={t("Add folder")}
+								data-testid="sidebar-add-folder"
+								onClick={() => setCreatingFolder({ parentId: null })}
+								className="flex size-8 shrink-0 items-center justify-center rounded-[7px] text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:bg-accent"
+							>
+								<FolderPlusIcon className="size-4" />
+							</button>
+						</Hint>
+					)}
+				</div>
+
+				{/* The three-way filter, HEADING THE LIST (owner round 8b,
+				    2026-10-05 — moved below the search): it scopes what the
+				    list shows, so it sits directly above it as a caption row;
+				    search stays the top muscle-memory target. Order: Teaching /
+				    Practice / All — the real modes first, "All" as the escape
+				    hatch on the right, mirroring the create-buttons above.
+				    Persisted client-side. */}
+				<div data-testid="session-kind-filter-band" className="pb-2">
+				<div className="mx-2 flex items-center gap-0.5" data-testid="session-kind-filter">
+					{(["teach", "practice", "all"] as const).map((f) => (
+						<button
+							key={f}
+							type="button"
+							data-testid={`kind-filter-${f}`}
+							aria-pressed={kindFilter === f}
+							onClick={() => setFilter(f)}
+							className={cn(
+								"h-8 flex-1 rounded-[7px] text-sm focus-visible:bg-accent",
+								kindFilter === f
+									? "bg-accent text-foreground"
+									: "text-muted-foreground hover:text-foreground",
+							)}
+						>
+							{f === "teach" ? t("Teaching") : f === "all" ? t("All") : t("Practice")}
+						</button>
+					))}
+				</div>
+				</div>
+
+				{folderFailure && (
+					<div role="alert" data-testid="sidebar-folder-error" className="mx-3 mt-2 flex items-start gap-2 text-xs text-error">
+						<span className="min-w-0 flex-1">{folderFailure}</span>
+						<button type="button" onClick={clearFolderFailure} className="shrink-0 text-muted-foreground hover:text-foreground">{t("Dismiss")}</button>
+					</div>
+				)}
+
+				{/* The bar overlays the rows (owner polish round): rules and
+				    highlights run to the edge; it shows while scrolling/hovering. */}
+				<OverlayScrollArea scrollRef={listRef} data-testid="session-list" areaClassName="min-h-16" className="flex flex-col" {...folderDrop.containerProps}>
+					{(creatingFolder?.parentId === null || (rows !== null && rows.length > 0)) && (
+						// isolate: the folder rules sit at z-10 above the rows; keep that
+						// inside this list so they don't paint over a floating side question
+						// dragged over the sidebar.
+						<div data-testid="session-rows" className="isolate mx-2">
+							{creatingFolder?.parentId === null && (
+								<NewFolderRow depth={0} compact={compactSessionList} onDone={() => setCreatingFolder(null)}
+									onCreate={(name) => changeFolders({ action: "create-folder", name, parentId: null })} />
+							)}
+							{renderTree(tree ?? [], 0)}
+						</div>
+					)}
+					{rows === null ? (
+						<div className="px-4 py-4 text-sm text-muted-foreground">{t("Loading…")}</div>
+					) : rows.length === 0 && (
+						<div className="px-4 py-4 text-sm text-muted-foreground">
+							{query.trim() ? t("No sessions match.") : t("No sessions yet.")}
+						</div>
+					)}
+					{/* Empty space below the list: drop here to move out of all folders. */}
+					{organization && (
+						<div data-testid="sidebar-root-drop" aria-label={t("Move outside folders")} data-drop-active={folderDrop.dropTarget === null}
+							className={cn("min-h-16 flex-1 transition-colors", folderDrop.dropTarget === null && "bg-accent/30")}
+							{...folderDrop.dropProps(null)} />
+					)}
+				</OverlayScrollArea>
+
+				<ActivitySection />
+				<div className="px-2 pb-2">
+					<Hint label={t("Settings")} action="open-settings" side="right">
+						<button type="button" onClick={() => openSettings()} data-testid="settings-entry"
+							className="flex h-[34px] w-full items-center gap-2.5 rounded-[7px] px-2.5 text-sm text-foreground/90 hover:bg-accent focus-visible:bg-accent">
+							<SettingsIcon className="size-4 text-muted-foreground" />
+							{t("Settings")}
+						</button>
+					</Hint>
+				</div>
+
+				{/* The context menu (wave 6 + the extraction-UX redesign): the
+				    coverage block above, then exactly two management actions
+				    (owner ruling — no more). MenuShell owns placement/focus/arrow
+				    cycling; the dismissal effect above owns the contract. */}
+				{ctxChatId !== null && (
+					<MenuShell onClose={() => { setCtxChatId(null); return "closed"; }}
+						anchorRef={ctxAnchorRef}
+						testid="session-context-menu"
+						preferredSide="down"
+						menuClass="flex w-52 flex-col gap-0.5 rounded-xl border bg-card p-2 text-xs shadow-xl"
+					>
+						{/* The two management actions first, then the extraction block
+						    (owner refinement round, 2026-09-24): Rename/Delete stay at the
+						    top, the coverage numbers + Extract affordance sit below the
+						    hairline — the block is info + a stateful affordance, the
+						    actions above it. Fetched on menu open (the block mounts WITH
+						    the menu); 409 = benign. Renders nothing on a failed read. */}
+						<button
+							type="button"
+							data-testid="ctx-rename"
+							onClick={() => {
+								setRenamingId(ctxChatId);
+								setCtxChatId(null);
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							{t("Rename")}
+						</button>
+						{/* Export as Markdown (owner, release polish 2026-10-06): the
+					    session-markdown engine's user-facing debut — same-origin
+						    anchor download; the route's Content-Disposition names the
+						    file. Sits with the management actions, above Delete (the
+						    destructive action stays last — the danger-fence law). */}
+						<button
+							type="button"
+							data-testid="ctx-export-md"
+							onClick={() => {
+								const chatId = ctxChatId;
+								setCtxChatId(null);
+								const a = document.createElement("a");
+								a.href = `/api/chats/${chatId}/markdown`;
+								a.download = ""; // the route's filename wins
+								document.body.appendChild(a);
+								a.click();
+								a.remove();
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							{t("Export as Markdown…")}
+						</button>
+						<button
+							type="button"
+							data-testid="ctx-delete"
+							onClick={() => {
+								const target = chats?.find((c) => c.id === ctxChatId);
+								if (target) setDeleting(target);
+								setCtxChatId(null);
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground"
+						>
+							{t("Delete…")}
+						</button>
+						{chats?.some((c) => c.id === ctxChatId && c.kind !== "practice") && (
+							<>
+								<div className="my-0.5 border-t border-border/60" aria-hidden="true" />
+								<CoverageMenuBlock chatId={ctxChatId} />
+							</>
+						)}
+					</MenuShell>
+				)}
+
+				{/* The folder menu (approved plan): Rename, New subfolder, Delete.
+				    Delete only removes folders that are empty everywhere and
+				    otherwise explains why, keeping the menu open. */}
+				{ctxFolderId !== null && (
+					<MenuShell onClose={() => { setCtxFolderId(null); return "closed"; }}
+						anchorRef={folderAnchorRef}
+						testid="folder-context-menu"
+						preferredSide="down"
+						menuClass="flex w-52 flex-col gap-0.5 rounded-xl border bg-card p-2 text-xs shadow-xl"
+					>
+						<button
+							type="button"
+							data-testid="folder-ctx-rename"
+							onClick={() => { setRenamingFolderId(ctxFolderId); setCtxFolderId(null); }}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							{t("Rename")}
+						</button>
+						<button
+							type="button"
+							data-testid="folder-ctx-new-subfolder"
+							onClick={() => {
+								const id = ctxFolderId;
+								setCtxFolderId(null);
+								if (searching) setSearchFolds((previous) => ({ query, ids: new Set([...(previous.query === query ? previous.ids : [])].filter((f) => f !== id)) }));
+								else setFolderOpen(id, true);
+								setCreatingFolder({ parentId: id });
+							}}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
+						>
+							{t("New subfolder")}
+						</button>
+						<button
+							type="button"
+							data-testid="folder-ctx-delete"
+							onClick={() => deleteFolder(ctxFolderId)}
+							className="flex items-center rounded-lg px-2.5 py-1.5 text-left text-muted-foreground/80 transition-colors hover:bg-accent hover:text-foreground"
+						>
+							{t("Delete")}
+						</button>
+					</MenuShell>
+				)}
+
+				{/* The two-option delete dialog (wave 6) — portaled to body
+				    by the component itself, lives here for state locality. */}
+				<DeleteSessionDialog
+					chat={deleting}
+					onClose={() => setDeleting(null)}
+					onDeleted={onDeleted}
+				/>
+				<DeleteFolderDialog
+					folder={deletingFolder}
+					onClose={() => setDeletingFolder(null)}
+					onStale={(message) => {
+						setDeletingFolder(null);
+						reportFolderFailure(message);
+					}}
+					onDeleted={onFolderDeleted}
+				/>
+			</SidebarFrame>
+	);
+}
+
+/** The app frame: sidebar inline + content. Rendered once in the root layout. */
+export function AppShell({ children }: { children: React.ReactNode }) {
+	const [contentRoot, setContentRoot] = useState<HTMLElement | null>(null);
+	const pathname = usePathname();
+	const { open } = useSidebar();
+	return (
+		<HostRouteLifetimeProvider pathname={pathname}>
+		<HostContentRootContext.Provider value={contentRoot}>
+			<InteractionLayersProvider><SettingsDialogProvider>
+				<SessionListProvider active={open || pathname === "/"} pathname={pathname}>
+					<SessionsSidebar />
+					<FilePathDropZone className="relative isolate min-w-0 flex-1" onContentRoot={setContentRoot}>{children}</FilePathDropZone>
+				</SessionListProvider>
+				{/* The single document-level keydown listener (keyboard wave A) —
+				    after the content in the tree, but it's window-level so order only
+				    matters for the events it dispatches, never for DOM priority. */}
+				<KeyboardShortcuts />
+				<PluginWidgets />
+				<StartupMessage />
+			</SettingsDialogProvider></InteractionLayersProvider>
+		</HostContentRootContext.Provider>
+		</HostRouteLifetimeProvider>
+	);
+}

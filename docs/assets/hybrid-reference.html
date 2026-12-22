@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LearnHarness · Hybrid design reference</title>
+<style>
+  :root { color-scheme: dark; --line: #252526; --accent: #ffad77; --muted: #a7a7ac }
+  * { box-sizing: border-box }
+  body { margin: 0; background: #101011; color: #f5f4f3; font: 13px/1.5 system-ui, sans-serif;
+    min-height: 100vh; display: grid; grid-template: 52px 1fr / 244px 1fr 261px }
+  nav, aside { background: #171718; display: flex; flex-direction: column; padding: 0 12px 12px }
+  nav { grid-row: span 2; border-right: 1px solid var(--line) }
+  aside { border-left: 1px solid var(--line); padding: 22px 18px }
+  header, .row, .tabs, .brand, .window, .actions, .track { display: flex; align-items: center; gap: 10px }
+  header { grid-column: span 2; border-bottom: 1px solid var(--line); padding: 0 18px; color: var(--muted) }
+  svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+  .window { height: 52px; padding: 0 8px; color: var(--muted) }
+  .lights { background: #ff605c; width: 11px; height: 11px; border-radius: 50%; box-shadow: 19px 0 #ffbd44,38px 0 #00ca4e }
+  .brand { padding: 8px 6px 20px; font-size: 15px; font-weight: 600; letter-spacing: -.5px }
+  .brand svg { width: 25px; height: 25px; color: var(--accent) }
+  .row { min-height: 33px; color: #c8c8cc; padding: 0 9px; border-radius: 7px }
+  .selected { color: white; background: #ffffff10 }
+  .child { padding-left: 32px }
+  .dot { display: inline-block; border-radius: 50%; background: var(--accent); width: 6px; height: 6px }
+  .child:not(.selected) .dot { background: #68686f }
+  time, small, .muted, h3 { color: var(--muted); font-size: 12px; font-weight: 400 }
+  time, .right { margin-left: auto }
+  footer { margin-top: auto; padding-top: 40px }
+  h3 { margin: 26px 9px 8px; font-weight: 500 }
+  .tabs { gap: 17px; width: 224px; height: 100%; margin-left: 7px }
+  .tabs strong { color: white; border-bottom: 2px solid var(--accent); line-height: 50px }
+  strong { font-weight: 550; color: #f5f4f3 }
+  main { width: min(100% - 72px, 600px); margin: 34px auto }
+  canvas { width: 100%; height: 225px; display: block; mask-image: linear-gradient(90deg,transparent,#000 7%,#000 93%,transparent) }
+  .warm { color: var(--accent); font-weight: 500 }
+  .warm .dot { margin-right: 6px; vertical-align: 2px }
+  h1 { margin: 6px 0 4px; font-size: 36px; line-height: 1.25; letter-spacing: -1.4px; font-weight: 600 }
+  p { color: var(--muted); margin: 0; font-size: 15px }
+  .actions { margin: 24px 0 36px }
+  .actions span { padding: 8px 16px; border: 1px solid #373739; border-radius: 8px; font-weight: 550 }
+  .actions span:first-child { color: #21150e; border-color: var(--accent); background: var(--accent) }
+  section { border-top: 1px solid var(--line); padding-top: 22px }
+  h2 { font-size: 14px; font-weight: 600; margin: 0 0 12px }
+  section .row { padding: 0; min-height: 38px }
+  .track { gap: 4px; margin: 14px 0 18px }
+  .track i { height: 3px; flex: 1; background: #343436; border-radius: 3px }
+  .track i:nth-child(-n+2) { background: #dfdfde }
+  .track i:nth-child(3) { background: var(--accent) }
+  ol { margin: 0 0 22px; padding: 0; list-style: none }
+  li { display: flex; align-items: center; gap: 12px; height: 39px; color: var(--muted); position: relative }
+  li:not(:last-child)::after { content: ''; position: absolute; width: 1px; background: #353537; top: 28px; height: 22px; left: 7px }
+  li::before { content: ''; width: 14px; height: 14px; border-radius: 50%; border: 1px solid #57575e; text-align: center; font: 11px/14px system-ui }
+  li:nth-child(-n+2)::before { content: '✓'; color: white }
+  li.warm::before { border-color: currentColor; background: currentColor; box-shadow: inset 0 0 0 3px #171718 }
+  @media(max-width: 1000px) { body { grid-template-columns: 244px 1fr } aside, .tabs { display: none } header { grid-column: 2 } }
+  @media(max-width: 760px) { body { grid-template-columns: 1fr } nav { display: none } header { grid-column: 1 } main { width: calc(100% - 40px); margin-top: 0 } }
+</style>
+<body>
+<nav>
+  <div class="window"><span class="lights"></span><svg class="right" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M9 4v16"/></svg></div>
+  <div class="brand"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="11.5" stroke-width="2.1"/><circle cx="24" cy="8" r="6" stroke-width="2.4" fill="#171718"/><circle cx="8" cy="24" r="7" fill="currentColor"/></svg>LearnHarness</div>
+  <div class="row"><svg viewBox="0 0 24 24"><path d="M3 10l9-8 9 8v11h-7v-7h-4v7H3z"/></svg>Home</div>
+  <div class="row"><svg viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v15q6-2 10 0 4-2 10 0V5q-6-2-10 1v14"/></svg>Current lesson</div>
+  <div class="row"><svg viewBox="0 0 24 24"><path d="M4 3h16v13l-5 5H4z M15 21v-5h5 M8 8h8 M8 12h5"/></svg>Session notes</div>
+  <h3>Sessions</h3>
+  <div class="row">⌄　Machine learning</div>
+  <div class="row child selected"><i class="dot"></i>Gradient descent<time>2m</time></div>
+  <div class="row child"><i class="dot"></i>Neural networks</div>
+  <div class="row child"><i class="dot"></i>Backpropagation</div>
+  <div class="row">⌄　Mathematics</div>
+  <div class="row child"><i class="dot"></i>Bayes’ theorem</div>
+  <div class="row child"><i class="dot"></i>Eigenvalues &amp; vectors</div>
+  <div class="row child"><i class="dot"></i>Fourier transform</div>
+  <footer><div class="row">◴　Background tasks</div><div class="row">⚙　Settings</div></footer>
+</nav>
+<header>Home　›　<strong>Machine learning</strong>
+  <svg class="right" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M15 4v16"/></svg>
+  <div class="tabs"><strong>Study plan</strong>Notes</div>
+</header>
+<main>
+  <canvas aria-label="Gradient descent on a loss surface"></canvas>
+  <div class="warm"><i class="dot"></i> Continue learning</div>
+  <h1>Gradient descent</h1>
+  <p>Step 3 of 6　·　Choosing a learning rate</p>
+  <div class="actions"><span>Resume　→</span><span>Practice topic</span></div>
+  <section><h2>In this step</h2>
+    <div class="row"><small>01</small> Explore the curve</div>
+    <div class="row"><small>02</small> Make a prediction</div>
+    <div class="row"><small>03</small> Review the result</div>
+  </section>
+</main>
+<aside>
+  <strong>Gradient descent <small style="float:right">3 / 6</small></strong>
+  <div class="track"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+  <ol><li>The loss function</li><li>Reading the gradient</li><li class="warm">Choosing a learning rate</li>
+    <li>Batch vs. stochastic</li><li>Convergence</li><li>Practice &amp; recap</li></ol>
+  <section><h2>Materials</h2><div class="row">▤　Lecture 03.pdf</div><div class="row">▤　Optimization notes.md</div></section>
+</aside>
+<script>
+  const canvas = document.querySelector("canvas");
+  const ctx = canvas.getContext("2d");
+  function draw() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    canvas.width = w * 2;
+    canvas.height = h * 2;
+    ctx.scale(2, 2);
+    function point(x, y, radius, color) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    function line(n, sample, color, width) {
+      ctx.beginPath();
+      for (let j = 0; j <= n; j++) ctx.lineTo(...sample(j / n));
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.stroke();
+    }
+    for (let x = 8; x < w; x += 18)
+      for (let y = 5; y < h; y += 18) point(x, y, .75, "#ffffff28");
+    ctx.translate(w / 2, h / 2);
+    const scale = Math.min(w / 585, h / 225);
+    ctx.scale(scale, scale);
+    const project = (x, y) => [191*x + 94*y, 58 + 44*y - 12*x - 85*x*x - 23*y*y + 14*Math.sin(4*x - 1.6*y)];
+    for (let i = -16; i <= 16; i++) {
+      line(90, u => project(2*u - 1, i / 16), "#dbd6cd70", .82);
+      line(60, u => project(i / 16, 2*u - 1), "#dbd6cd64", .8);
+    }
+    const path = [[-.99,-.75],[-.81,-.61],[-.62,-.48],[-.46,-.35],[-.30,-.20],[-.16,-.1],[0,0],[.10,.09]].map(([x,y]) => project(x,y));
+    ctx.shadowColor = "#ff8f54";
+    ctx.shadowBlur = 14;
+    line(path.length - 1, u => path[Math.round(u * (path.length - 1))], "#ff9755", 2.5);
+    path.forEach(([x, y], i) => {
+      point(x, y, i === 7 ? 8 : 4.7, "#ff9755");
+      point(x, y, i === 7 ? 4 : 2.1, "#ffe4bf");
+    });
+  }
+  new ResizeObserver(draw).observe(canvas);
+</script>
+</body>
+</html>

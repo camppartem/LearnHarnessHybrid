@@ -1,0 +1,366 @@
+"use client";
+
+import { useT } from "@/components/i18n";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { SurfaceRegion, usePageSurfaceBoundary, useSurfaceChromeStyle } from "./plugin-surfaces";
+import { RightPanelRegion, RightPanelRevealButton } from "./right-panel";
+import { ArrowUpIcon, BookOpenIcon, DumbbellIcon } from "lucide-react";
+import { GraphView } from "@/components/graph-view";
+import { MinimalHome } from "@/components/minimal-home";
+import { SetupDialog } from "@/components/setup-dialog";
+import { ComposerActions, NodePickerControl } from "@/components/composer-actions";
+import { useModelSetup, selectedModelUnavailable, openModelPicker, ModelSetupButton } from "@/components/setup-cta";
+import { DictationBar, DictationButton, joinDictation, useDictation } from "@/components/dictation";
+import { useFieldCycle } from "@/components/field-cycle";
+import { useOptionalInteractionLayers } from "./interaction-layers";
+import { isInteractionScopeEligible } from "./plugin-input-focus";
+import { SidebarToggle, SidebarToggleSpacer } from "@/components/sidebar";
+import { StatsBar } from "@/components/stats-bar";
+import { OPENING_PROMPT_FAILURE } from "@/components/opening-prompt";
+import { PathInput } from "@/components/path-input";
+import { AttachFilesButton } from "@/components/attach-files-button";
+import { SessionStarter } from "@/components/start-session";
+import { HomeDashboard } from "./home-dashboard";
+import { ChainTableOverlay } from "./chain-table";
+import { useDraftGraphPicker } from "./draft-graph-picker";
+import type { TurnUsage } from "@/src/core";
+
+const TOP_ROW = "pointer-events-none absolute inset-x-0 top-0 flex items-center gap-2 px-3 py-2";
+
+/** Both pages use the same guarded composer, plugin surfaces and practice selection. */
+export function Home({
+	initialConfigured,
+	graph = false,
+	rendering = true,
+}: {
+	initialConfigured: boolean;
+	graph?: boolean;
+	/** Show the knowledge summary instead of the canvas when rendering is off. */
+	rendering?: boolean;
+}) {
+	const t = useT();
+	const controller = useOptionalInteractionLayers();
+	const router = useRouter();
+	const pathname = usePathname();
+	const bodyRef = useRef<HTMLDivElement>(null);
+	const frameRef = useRef<HTMLDivElement>(null);
+	const panelRef = useRef<HTMLElement>(null);
+	const viewKey = graph ? "/graph" : "/";
+	const surfaceTarget = usePageSurfaceBoundary({ active: pathname === viewKey, viewKey, bodyRef, frameRef, panelRef, panelView: ["home"] });
+	const chromeStyle = useSurfaceChromeStyle(surfaceTarget);
+	const [folderFilterSlot, setFolderFilterSlot] = useState<HTMLElement | null>(null);
+	const [topic, setTopic] = useState("");
+	/* The topic MIRROR ("nothing gets lost" round, 2026-10-01 — same
+	 * mechanics as the chat composer, owner's consistency ruling): a
+	 * dictation flush lands via setState, invisible to a closure that
+	 * waited through `await finish()`. Kept current at every write. */
+	const topicRef = useRef("");
+	// First-run gate (model-slots wave, owner 2026-09-20): chats cannot
+	// start until the user has picked all three slots — no defaults for
+	// 33 providers. The dock shows the CTA while unconfigured; submitting
+	// a topic opens the setup dialog WITH THE DRAFT PRESERVED (Save
+	// stores slots only; the learner sends the message themselves).
+	const { catalog, configured, zeroKeys } = useModelSetup(initialConfigured);
+	const [setupOpen, setSetupOpen] = useState(false);
+	// Voice dictation (STT wave, 2026-09-17): finals append at the end of the
+	// topic draft; the strip lives in the stats bar's middle slot.
+	const dictation = useDictation({
+		// Ref-first: the join reads the mirror so the send resuming after
+		// `await finish()` sees the dictated tail.
+		append: (t) => {
+			const v = joinDictation(topicRef.current, t);
+			topicRef.current = v;
+			setTopic(v);
+		},
+	});
+	const [busy, setBusy] = useState(false);
+	const startingRef = useRef(false);
+	const starterRef = useRef(new SessionStarter());
+	const [startError, setStartError] = useState(false);
+	/* Run end focuses the topic input (owner, 2026-10-01): the hands are on
+	 * the keyboard from the stop. Falling edge only; this surface's only
+	 * dictation target IS this textarea, so no case-split is needed. */
+	const topicInputRef = useRef<HTMLDivElement>(null);
+	// Tab navigates INTO the topic composer (owner, keyboard round
+	// 2026-10-06): the only text field on this surface — and home's
+	// composer is its OWN textarea, not the shared Composer component,
+	// so the chain is the ref itself (the smoke caught a selector that
+	// matched nothing here).
+	const cycleTopicField = useCallback(
+		(): readonly HTMLElement[] => (topicInputRef.current ? [topicInputRef.current] : []),
+		[],
+	);
+	useFieldCycle(cycleTopicField);
+	const dictationWasActiveRef = useRef(false);
+	useEffect(() => {
+		if (dictation.active) {
+			dictationWasActiveRef.current = true;
+		} else if (dictationWasActiveRef.current) {
+			dictationWasActiveRef.current = false;
+			if (isInteractionScopeEligible(topicInputRef.current, controller)) topicInputRef.current!.focus();
+		}
+	}, [dictation.active, controller]);
+
+	/* PRACTICE MODE (owner, 2026-10-04): the graph composer's teach |
+	 *  practice switch — practice creates a kind:"practice" session and
+	 *  may carry proposition picks from the chain table (the chip above
+	 *  the composer opens the picker; the picks seed the opening prompt).
+	 *  Not enforcing any input format — the picks are a convenience. */
+	const [mode, setMode] = useState<"teach" | "practice">("teach");
+	const { picks: practiceProps, applyPicks: setPracticeProps, open: chainSelectOpen,
+		setOpen: setChainSelectOpen, snapshot, error: pickerError, openPicker } = useDraftGraphPicker(graph);
+	// The chain table is CONTROLLED off this id set (the lifted pick).
+	const pickedIds = useMemo(() => new Set(practiceProps.map((p) => p.id)), [practiceProps]);
+
+	/* FINISH DICTATION FIRST (owner, 2026-10-01): Enter may arrive while a
+	 * run is live with the topic still deferred in the run's buffer — stop
+	 * the run, let the last finals land, THEN read the REF mirror (not the
+	 * state closure) and run. Applies before the setup/key guards too, so
+	 * an intercepted draft is the complete one. */
+	const start = () => {
+		if (!dictation.active) {
+			void begin();
+			return;
+		}
+		// The recorder displays its error; do not start a session with a partial draft.
+		void dictation.finish().then(() => begin(), () => {});
+	};
+	const begin = async () => {
+		const t = topicRef.current.trim();
+		if (!t || startingRef.current) return;
+		// Unconfigured: the send INTERCEPTS into the setup flow (the draft
+		// stays in the textarea; the learner sends it after Save).
+		if (!configured) {
+			setSetupOpen(true);
+			return;
+		}
+		// The pre-send KEY guards (owner interlude, no-orphan-chats): the
+		// models case guards BEFORE creation; the key cases must too — a
+		// refused first send would otherwise leave an orphan error-shell
+		// chat in the sidebar (the 503 lands only after POST /api/chats
+		// already created the record). Zero providers opens connection setup;
+		// an unavailable selection with another provider opens its ordinary
+		// picker. The server's admission gate remains the belt.
+		if (zeroKeys) {
+			setSetupOpen(true);
+			return;
+		}
+		const strong = catalog?.slots.strong?.model;
+		if (selectedModelUnavailable(catalog, strong ? `${strong.provider}:${strong.id}` : undefined)) {
+			openModelPicker();
+			return; // Preserve the draft and never create an orphan session.
+		}
+		startingRef.current = true;
+		setBusy(true);
+		setStartError(false);
+		try {
+			// The map context (owner, 2026-10-04): picks in EITHER mode ride
+			// the CREATION as graphContext — the server writes a
+			// graph-context marker as message[0] (a separate custom message
+			// before the learner's first user message, propositions + the
+			// chains among them); the prompt stays the learner's own words.
+			const target = await starterRef.current.start({
+				title: t,
+				...(mode === "practice" ? { kind: "practice" } : {}),
+				...(practiceProps.length > 0 ? { graphContext: { propositions: practiceProps } } : {}),
+			}, fetch, JSON.stringify(catalog?.slots.strong));
+			router.push(target);
+		} catch {
+			startingRef.current = false;
+			setBusy(false);
+			setStartError(true);
+		}
+	};
+
+	const practiceTopic = (title: string) => {
+		setMode("practice");
+		// Preserve an existing draft, including any attached file paths.
+		if (!topicRef.current.trim()) {
+			topicRef.current = title;
+			setTopic(title);
+		}
+		topicInputRef.current?.focus();
+	};
+
+	const composer = (
+		<div data-graph-composer={graph ? "" : undefined} className={graph ? "pointer-events-none absolute inset-x-0 bottom-0 pb-5" : "pb-5"}>
+			<div className="pointer-events-auto mx-auto w-full max-w-[46rem] px-4">
+				{/* The pick bar (owner vision, 2026-10-04): the chain
+				    table's selection is PERSISTENT — picked
+				    propositions show here as a count + Clear in EITHER
+				    mode (it survives mode switches; only a practice
+				    send consumes it). Practice mode with nothing picked
+				    shows the pick HINT so the affordance is discoverable;
+				    teaching mode with nothing picked renders nothing. */}
+				<ComposerActions
+					picker={(practiceProps.length > 0 || mode === "practice") && (
+						<NodePickerControl
+							count={practiceProps.length}
+							onOpen={openPicker}
+							onClear={() => setPracticeProps([])}
+						/>
+					)}
+					setup={(zeroKeys || !configured) && (
+						<ModelSetupButton inline connect={zeroKeys} onOpen={() => setSetupOpen(true)} />
+					)}
+				/>
+				{pickerError && <p role="alert" className="mb-2 text-sm text-destructive">{t("Couldn’t load the graph. Try picking nodes again.")}</p>}
+				{startError && <p role="alert" className="mb-2 text-sm text-destructive">{OPENING_PROMPT_FAILURE}</p>}
+				<form
+					data-attachment-composer=""
+					className="@container/prompt flex flex-wrap items-end justify-end gap-1.5 rounded-2xl border bg-card p-1.5 shadow-lg"
+					onSubmit={(e) => {
+						e.preventDefault();
+						void start();
+					}}
+				>
+					<PathInput
+						ref={topicInputRef}
+						value={topic}
+						onValueChange={(value) => {
+							topicRef.current = value;
+							setTopic(value);
+						}}
+						defaultDropTarget
+						onKeyDown={(e) => {
+							if (!isInteractionScopeEligible(e.currentTarget, controller)) return;
+							// Esc ends dictation (the dictate decisions: click-again or
+							// Esc) — stopPropagation claims it (keyboard wave A) so
+							// the window chain doesn't also abort a turn.
+							if (e.key === "Escape" && dictation.active) {
+								controller?.claimEscape(e);
+								e.preventDefault();
+								e.stopPropagation();
+								dictation.cancel();
+								return;
+							}
+							if (e.key === "Enter" && !e.shiftKey) {
+								e.preventDefault();
+								void start();
+							}
+						}}
+						placeholder={mode === "practice" ? t("What do you want to practice?") : t("What do you want to learn?")}
+						autoFocus
+						className="field-sizing-content lh-input max-h-48 min-h-10 flex-1 @max-[380px]/prompt:basis-full resize-none bg-transparent px-2.5 py-2 outline-none placeholder:text-muted-foreground"
+					/>
+					<AttachFilesButton editorRef={topicInputRef} />
+					<DictationButton dictation={dictation} />
+					<button
+						type="submit"
+						aria-label={t("Start session")}
+						disabled={(!topic.trim() && !dictation.active) || busy}
+						className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:opacity-90 disabled:opacity-40"
+					>
+						<ArrowUpIcon className="size-5" />
+					</button>
+				</form>
+				{/* Same as the chat view's under-composer stats bar (owner) — no
+				    session yet, so the LEFT side renders nothing (wave 7 sweep)
+				    while the RIGHT keeps the strong-slot control (fix wave: the
+				    pills write /api/settings/models). */}
+				<StatsBar
+					dictationSlot={<DictationBar dictation={dictation} feedbackOnly />}
+					turns={[] as TurnUsage[]}
+					leadingSlot={
+						<div className="flex items-center gap-0.5 rounded-lg border border-border bg-background p-0.5" data-testid="home-mode-switch">
+							{(["teach", "practice"] as const).map((m) => (
+								<button
+									key={m}
+									type="button"
+									data-testid={`home-mode-${m}`}
+									aria-pressed={mode === m}
+									onClick={() => setMode(m)}
+									className={
+										"flex h-7 items-center gap-1.5 rounded-sm px-2 text-sm transition-colors " +
+										(mode === m
+											? "bg-accent text-foreground [&>svg]:text-(--lh-accent)"
+											: "text-muted-foreground hover:text-foreground")
+									}
+								>
+									{m === "practice" ? <DumbbellIcon aria-hidden="true" className="size-3.5" /> : <BookOpenIcon aria-hidden="true" className="size-3.5" />}
+									{m === "teach" ? t("Teach") : t("Practice")}
+								</button>
+							))}
+						</div>
+					}
+				/>
+			</div>
+		</div>
+	);
+
+	return (
+		<div ref={frameRef} data-page-frame="" className="flex h-dvh min-w-0">
+			{!graph ? (
+				<HomeDashboard active={pathname === "/"} target={surfaceTarget} bodyRef={bodyRef}
+					composer={composer} onPractice={practiceTopic} disabled={busy || dictation.active}
+					picker={chainSelectOpen && snapshot && (
+						<ChainTableOverlay open selectMode nodes={snapshot.propositions} chains={snapshot.chains}
+							sessions={snapshot.sessions} fileSources={snapshot.fileSources}
+							onClose={() => setChainSelectOpen(false)} controlledSelection={pickedIds}
+							onSelectionChange={ids => setPracticeProps(snapshot.propositions
+								.filter(node => ids.has(node.id))
+								.map(({ id, name, statement }) => ({ id, name, statement })))} />
+					)}
+				/>
+			) : (
+				<div className="relative min-w-0 flex-1">
+					{/* Electron subtracts interactive regions in DOM order. The drag mask
+					    must precede every control that overlaps it. */}
+					<div className="lh-drag absolute inset-x-0 top-0 h-13" aria-hidden="true" />
+					<div ref={bodyRef} data-page-main-body="" className="absolute inset-0 flex">
+						<div data-graph-workspace="" className="@container/workspace relative min-w-0 flex-1">
+							<main className="absolute inset-0">
+								{rendering ? (
+									<GraphView
+										folderFilterSlot={folderFilterSlot}
+										chainSelectOpen={chainSelectOpen}
+										practiceSelection={pickedIds}
+										onPracticeSelectionChange={setPracticeProps}
+										onChainSelectClose={() => setChainSelectOpen(false)}
+									/>
+								) : (
+									<MinimalHome
+										chainSelectOpen={chainSelectOpen}
+										practiceSelection={pickedIds}
+										onPracticeSelectionChange={setPracticeProps}
+										onChainSelectClose={() => setChainSelectOpen(false)}
+									/>
+								)}
+							</main>
+							{composer}
+							{rendering && (
+								<div className={TOP_ROW}>
+									<SidebarToggleSpacer />
+									<div ref={setFolderFilterSlot} data-testid="graph-folder-filter-slot" className="pointer-events-auto empty:hidden" />
+								</div>
+							)}
+						</div>
+						<SurfaceRegion target={surfaceTarget} />
+					</div>
+					{/* The floating controls stay above plugin surfaces at the same paint rank. */}
+					<header style={chromeStyle} className={TOP_ROW}>
+						<div className="pointer-events-auto contents">
+							<SidebarToggle />
+						</div>
+						<RightPanelRevealButton target={surfaceTarget} floating />
+					</header>
+				</div>
+			)}
+			<RightPanelRegion regionRef={panelRef} />
+
+			{/* First-run setup (unconfigured): the CTA's target and the send
+			    interception's landing surface — stage 1 is the self-contained
+			    first-key screen (zero-keys wave); Save never sends — the
+			    draft stays for the learner to send (owner 2026-10-09). */}
+			<SetupDialog
+				open={setupOpen}
+				onClose={() => setSetupOpen(false)}
+				onDone={() => {
+					setSetupOpen(false);
+					// Save only saves: the draft waits in the composer.
+				}}
+			/>
+		</div>
+	);
+}

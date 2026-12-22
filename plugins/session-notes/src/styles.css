@@ -1,0 +1,112 @@
+.lh-session-notes {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  font-family: var(--font-ui);
+  color: var(--foreground);
+  background: var(--lh-sidebar, var(--background));
+}
+
+.lh-session-notes-editor {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.lh-session-notes .cm-editor { height: 100%; }
+.lh-session-notes .cm-editor.cm-focused {
+  outline: 1px solid var(--ring);
+  outline-offset: -1px;
+}
+.lh-session-notes .cm-scroller {
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-family: var(--font-prose);
+  font-size: var(--lh-prose-size);
+  line-height: var(--lh-prose-leading);
+}
+.lh-session-notes .cm-editor .cm-content {
+  padding: 1rem 1rem 2rem;
+  caret-color: var(--lh-accent, currentColor);
+}
+.lh-session-notes .cm-line:not(:where([data-lh-md-list], [data-lh-md-quote], [data-lh-md-code])) { padding: 0; }
+.lh-session-notes .lh-notes-delimiter {
+  font-family: var(--font-mono);
+  color: var(--muted-foreground);
+}
+.lh-session-notes .lh-notes-token { color: var(--lh-notes-token-light, inherit); }
+.dark .lh-session-notes .lh-notes-token { color: var(--lh-notes-token-dark, inherit); }
+
+.lh-session-notes .lh-notes-block { min-width: 0; white-space: normal; }
+/* Blank Markdown lines already give separate blocks breathing room. */
+.lh-session-notes .lh-notes-block .lh-prose > :first-child { margin-block-start: 0; }
+.lh-session-notes .lh-notes-block .lh-prose > :last-child { margin-block-end: 0; }
+/* These renderer wells have their own external margins as well. */
+.lh-session-notes .lh-notes-block :is(.katex-display, [data-streamdown="code-block"]) { margin-block: 0; }
+.lh-session-notes .lh-notes-inline {
+  display: inline;
+  white-space: normal;
+}
+/* The SDK owns the wrappers and DOM. Make just the formatting boxes inline;
+   don't detach children, parse their HTML, or make the widget editable. */
+.lh-session-notes .lh-notes-inline > [data-plugin-ui-widget],
+.lh-session-notes .lh-notes-inline > [data-plugin-ui-widget] > .lh-prose,
+.lh-session-notes .lh-notes-inline > [data-plugin-ui-widget] > .lh-prose > p {
+  display: contents;
+}
+
+.lh-session-notes-status {
+  padding: .5rem 1rem;
+  border-top: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: end;
+}
+.lh-session-notes-status:empty { display: none; }
+.lh-session-notes-editor[hidden] + .lh-session-notes-status {
+  padding-block: 1rem;
+  border: none;
+  text-align: start;
+}
+
+.lh-session-notes-error:not([hidden]) {
+  max-height: 50%;
+  overflow: auto;
+  padding: .75rem 1rem;
+  background: var(--card);
+  border-inline-start: 2px solid var(--destructive);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.lh-session-notes-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-top: .625rem;
+}
+.lh-session-notes-recovery {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .75rem;
+  padding: 1.25rem;
+  font-family: var(--font-ui);
+  font-size: 14px;
+}
+.lh-session-notes-recovery h2 { font-size: 16px; font-weight: 600; }
+.lh-session-notes-recovery p { color: var(--muted-foreground); }
+.lh-session-notes-recovery button { max-width: 100%; height: auto; white-space: normal; }
+.lh-session-notes-recovery textarea {
+  width: 100%;
+  min-height: 9rem;
+  padding: .75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: 13px/1.5 var(--font-mono);
+  background: var(--background);
+  color: var(--foreground);
+}
+.lh-session-notes-recovery textarea:focus-visible { outline: 2px solid var(--ring); }
